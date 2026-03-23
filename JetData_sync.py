@@ -1,36 +1,104 @@
-from openpyxl import load_workbook
-import pandas as pd
+import argparse
+import configparser
+import sys
+from math import cos, radians
 from pathlib import Path
 
+import pandas as pd
+from openpyxl import load_workbook
+
 # ============================================================
-# CONFIGURAZIONE
+# COSTANTI
 # ============================================================
-FILE_INPUT = Path("C0107_G_Input-Prova.xlsx")
-FILE_DEST = Path("C0107_G_Incl-Prova.xlsx")
-FILE_OUTPUT = Path("C0107_G_Incl-Prova_compilato.xlsx")
-
-SHEET_INPUT = "Col_Data"
-SHEET_DEST = "Sheet1"
-
-# Nel file input l'intestazione vera è alla riga 2 di Excel
-HEADER_ROW_INPUT_PANDAS = 1
-
-# Unità del progetto/input: "m" oppure "ft"
-INPUT_UNIT = "m"
-
-DEBUG_HEADERS = True
-
 FT_TO_M = 0.3048
 M_TO_FT = 1 / FT_TO_M
+
+
+def calc_depth_along_axis(gse, elevation, vert_ang_deg):
+    """
+    Calcola la profondità lungo l'asse di perforazione
+    a partire dalla differenza verticale e dall'angolo
+    di inclinazione dalla verticale.
+    """
+    return (gse - elevation) / cos(radians(vert_ang_deg))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Trasferisce i dati Jet Grout da file Excel di input a file Excel macchina."
+    )
+
+    parser.add_argument(
+        "--config",
+        default="config.ini",
+        help="Percorso del file di configurazione (default: config.ini)"
+    )
+
+    return parser.parse_args()
+
+
+import sys
+
+def get_base_path():
+    """
+    Restituisce il path base sia in modalità script che exe
+    """
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).parent
+    return Path(__file__).parent
+
+
+def load_config(config_name):
+    base_path = get_base_path()
+    config_path = base_path / config_name
+
+    config = configparser.ConfigParser()
+    read_files = config.read(config_path)
+
+    if not read_files:
+        raise FileNotFoundError(f"File di configurazione non trovato: {config_path}")
+
+    return config
+
+
+args = parse_args()
+config = load_config(args.config)
+
+FILE_INPUT = Path(config["paths"]["input_file"])
+FILE_DEST = Path(config["paths"]["dest_file"])
+
+output_file_str = config["paths"].get("output_file", "").strip()
+if output_file_str:
+    FILE_OUTPUT = Path(output_file_str)
+else:
+    FILE_OUTPUT = FILE_DEST.with_name(FILE_DEST.stem + "_compilato.xlsx")
+
+SHEET_INPUT = config["settings"].get("sheet_input", "Col_Data")
+SHEET_DEST = config["settings"].get("sheet_dest", "Sheet1")
+HEADER_ROW_INPUT_PANDAS = config["settings"].getint("header_row_input", 1)
+INPUT_UNIT = config["settings"].get("input_unit", "m").strip().lower()
+DEBUG_HEADERS = config["settings"].getboolean("debug_headers", False)
+
+if INPUT_UNIT not in ("m", "ft"):
+    raise ValueError("Nel file config, 'input_unit' deve essere 'm' oppure 'ft'")
+
+if not FILE_INPUT.exists():
+    raise FileNotFoundError(f"File input non trovato: {FILE_INPUT}")
+
+if not FILE_DEST.exists():
+    raise FileNotFoundError(f"File destinazione non trovato: {FILE_DEST}")
+
+print("File input :", FILE_INPUT.resolve())
+print("File dest  :", FILE_DEST.resolve())
+print("File output:", FILE_OUTPUT.resolve())
+print("Unità input:", INPUT_UNIT)
+print("Foglio input:", SHEET_INPUT)
+print("Foglio dest :", SHEET_DEST)
 
 # ============================================================
 # LETTURA FILE INPUT
 # ============================================================
 df_in = pd.read_excel(FILE_INPUT, sheet_name=SHEET_INPUT, header=HEADER_ROW_INPUT_PANDAS)
-
-print("File input:", FILE_INPUT.resolve())
-print("Shape input:", df_in.shape)
-print("Colonne input:", list(df_in.columns))
 
 # ============================================================
 # PREPARAZIONE DATI INPUT
@@ -61,11 +129,60 @@ df_in["variations"] = df_in["variations"].fillna(0).astype(int)
 df_in["East_fill"] = df_in["East"].ffill()
 df_in["North_fill"] = df_in["North"].ffill()
 
-# Profondità totale della colonna = max(Depth_BOT) per ogni ID
-df_in["Depth_BOT_TOTAL"] = df_in.groupby("ID_key")["Depth_BOT"].transform("max")
+# ============================================================
+# PROFONDITÀ CALCOLATE LUNGO ASSE
+# ============================================================
+df_in["Depth_TOP_calc"] = df_in.apply(
+    lambda r: calc_depth_along_axis(r["GSE"], r["TOP_El"], r["VertAng"]),
+    axis=1
+)
+
+df_in["Depth_BOT_calc"] = df_in.apply(
+    lambda r: calc_depth_along_axis(r["GSE"], r["BOT_El"], r["VertAng"]),
+    axis=1
+)
+
+print("\n--- Controllo profondità calcolate vs input ---")
+print(
+    df_in[
+        [
+            "ID_NUM",
+            "Depth_TOP", "Depth_TOP_calc",
+            "Depth_BOT", "Depth_BOT_calc"
+        ]
+    ]
+)
+
+# ============================================================
+# DIFFERENZE (CONTROLLO QUALITÀ)
+# ============================================================
+df_in["diff_TOP"] = df_in["Depth_TOP_calc"] - df_in["Depth_TOP"]
+df_in["diff_BOT"] = df_in["Depth_BOT_calc"] - df_in["Depth_BOT"]
+
+print("\n--- Differenze (calc - input) ---")
+print(df_in[["ID_NUM", "diff_TOP", "diff_BOT"]])
+
+TOL = 1e-6
+if (df_in["diff_TOP"].abs() > TOL).any() or (df_in["diff_BOT"].abs() > TOL).any():
+    print("\n⚠️ ATTENZIONE: differenze significative nelle profondità calcolate!")
+else:
+    print("\n✔ Profondità calcolate coerenti con i valori del file input")
+
+# ============================================================
+# PROFONDITÀ USATE DALLO SCRIPT
+# ============================================================
+# Profondità totale della colonna = max(Depth_BOT_calc) per ogni ID
+df_in["Depth_BOT_TOTAL"] = df_in.groupby("ID_key")["Depth_BOT_calc"].transform("max")
 
 # Profondità del tratto
-df_in["Depth_BOT_START"] = df_in["Depth_BOT"]
+df_in["Depth_BOT_START"] = df_in["Depth_BOT_calc"]
+
+# ============================================================
+# MINI CONTROLLO UTILE
+# ============================================================
+print("\n--- Controllo blocchi colonne ---")
+print(df_in[["ID_NUM", "ID_key", "block_rows", "variations"]])
+
 
 # ============================================================
 # PREPARAZIONE VALORI IN m E ft PER LE COLONNE OPERATIVE
@@ -76,8 +193,8 @@ if INPUT_UNIT == "m":
     df_in["Diam_m"] = df_in["Diam"]
     df_in["Diam_ft"] = df_in["Diam"] * M_TO_FT
 
-    df_in["Depth_TOP_m"] = df_in["Depth_TOP"]
-    df_in["Depth_TOP_ft"] = df_in["Depth_TOP"] * M_TO_FT
+    df_in["Depth_TOP_m"] = df_in["Depth_TOP_calc"]
+    df_in["Depth_TOP_ft"] = df_in["Depth_TOP_calc"] * M_TO_FT
 
     df_in["Depth_BOT_START_m"] = df_in["Depth_BOT_START"]
     df_in["Depth_BOT_START_ft"] = df_in["Depth_BOT_START"] * M_TO_FT
@@ -91,8 +208,9 @@ elif INPUT_UNIT == "ft":
     df_in["Diam_ft"] = df_in["Diam"]
     df_in["Diam_m"] = df_in["Diam"] * FT_TO_M
 
-    df_in["Depth_TOP_ft"] = df_in["Depth_TOP"]
-    df_in["Depth_TOP_m"] = df_in["Depth_TOP"] * FT_TO_M
+    # USA SEMPRE LE CALCOLATE
+    df_in["Depth_TOP_ft"] = df_in["Depth_TOP_calc"]
+    df_in["Depth_TOP_m"] = df_in["Depth_TOP_calc"] * FT_TO_M
 
     df_in["Depth_BOT_START_ft"] = df_in["Depth_BOT_START"]
     df_in["Depth_BOT_START_m"] = df_in["Depth_BOT_START"] * FT_TO_M
@@ -103,11 +221,6 @@ elif INPUT_UNIT == "ft":
 else:
     raise ValueError("INPUT_UNIT deve essere 'm' oppure 'ft'")
 
-# ============================================================
-# MINI CONTROLLO UTILE
-# ============================================================
-print("\n--- Controllo blocchi colonne ---")
-print(df_in[["ID_NUM", "ID_key", "block_rows", "variations"]])
 
 # ============================================================
 # COLONNE DA COPIARE
@@ -225,6 +338,13 @@ for i, row in df_src.iterrows():
 # ============================================================
 # SALVATAGGIO
 # ============================================================
-wb.save(FILE_OUTPUT)
+try:
+    wb.save(FILE_OUTPUT)
+    print(f"\nCreato: {FILE_OUTPUT.resolve()}")
 
-print(f"\nCreato: {FILE_OUTPUT.resolve()}")
+except PermissionError:
+    print("\n⚠️ ERRORE: impossibile salvare il file.")
+    print("Probabile causa: il file Excel è aperto.")
+    print("👉 Chiudere il file e riprovare.")
+    input("\nPremere INVIO per uscire...")
+    sys.exit(1)
