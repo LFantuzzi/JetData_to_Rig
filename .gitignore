@@ -1,5 +1,6 @@
 .DS_Store
 .idea/
+legacy/
 __pycache__/
 *.pyc
 *.xlsx
