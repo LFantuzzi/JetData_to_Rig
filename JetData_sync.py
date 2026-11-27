@@ -1,7 +1,7 @@
 import argparse
 import configparser
 import sys
-from math import cos, radians
+from math import cos, isfinite, radians
 from pathlib import Path
 
 import pandas as pd
@@ -99,6 +99,20 @@ print("Foglio dest :", SHEET_DEST)
 # LETTURA FILE INPUT
 # ============================================================
 df_in = pd.read_excel(FILE_INPUT, sheet_name=SHEET_INPUT, header=HEADER_ROW_INPUT_PANDAS)
+df_in = df_in.dropna(how="all")
+if df_in.empty:
+    raise ValueError(f"Il foglio {SHEET_INPUT} non contiene righe dati")
+
+# L'indice di pandas conserva la posizione originale dopo dropna.
+first_data_row = HEADER_ROW_INPUT_PANDAS + 2
+ids = df_in["ID_NUM"]
+duplicates = ids[ids.notna() & ids.duplicated(keep=False)]
+if not duplicates.empty:
+    details = []
+    for column_id, entries in duplicates.groupby(duplicates, sort=False):
+        rows = ", ".join(str(index + first_data_row) for index in entries.index)
+        details.append(f"{column_id!r}, righe Excel {rows}")
+    raise ValueError("ID_NUM ripetuti nel foglio:\n" + "\n".join(details))
 
 # ============================================================
 # PREPARAZIONE DATI INPUT
@@ -109,14 +123,25 @@ df_in["ID_NUM_raw"] = df_in["ID_NUM"]
 
 # Chiave colonna: propaga l'ID sulle righe del blocco
 df_in["ID_key"] = df_in["ID_NUM"].ffill()
+blocks = df_in.groupby("ID_key", sort=False)
 
-# Tengo solo le righe che appartengono davvero a una colonna
-valid_mask = df_in["ID_key"].notna()
+# Confronta ogni campo quando è compilato in tutte le righe del blocco.
+column_fields = ["East", "North", "GSE", "DipDir", "VertAng"]
+conflicts = []
+for column_id, block in blocks[column_fields]:
+    for field in column_fields:
+        values = block[field]
+        if values.notna().all() and values.nunique() > 1:
+            details = ", ".join(
+                f"riga {index + first_data_row} = {value!r}"
+                for index, value in values.items()
+            )
+            conflicts.append(f"{column_id!r}, {field}: {details}")
+if conflicts:
+    raise ValueError("Valori diversi nello stesso blocco:\n" + "\n".join(conflicts))
 
 # Numero righe del blocco per ogni ID
-df_in.loc[valid_mask, "block_rows"] = (
-    df_in.loc[valid_mask].groupby("ID_key")["ID_key"].transform("count")
-)
+df_in["block_rows"] = blocks["ID_key"].transform("count")
 
 # Variations = numero righe del blocco - 1
 df_in["variations"] = df_in["block_rows"] - 1
@@ -132,41 +157,53 @@ df_in["North_fill"] = df_in["North"].ffill()
 # ============================================================
 # PROFONDITÀ CALCOLATE LUNGO ASSE
 # ============================================================
-df_in["Depth_TOP_calc"] = df_in.apply(
-    lambda r: calc_depth_along_axis(r["GSE"], r["TOP_El"], r["VertAng"]),
-    axis=1
+geometry = df_in[["GSE", "VertAng", "TOP_El", "BOT_El"]].apply(
+    pd.to_numeric, errors="coerce"
 )
+# Eredita solo i valori assenti, senza propagare celle non numeriche.
+for field in ("GSE", "VertAng"):
+    inherited = geometry[field].groupby(df_in["ID_key"]).ffill()
+    inherit_mask = df_in["ID_NUM"].isna() & df_in[field].isna()
+    geometry[field] = geometry[field].mask(inherit_mask, inherited)
 
-df_in["Depth_BOT_calc"] = df_in.apply(
-    lambda r: calc_depth_along_axis(r["GSE"], r["BOT_El"], r["VertAng"]),
-    axis=1
-)
+top_depths = []
+bottom_depths = []
+for index, gse, angle, top, bottom in geometry.itertuples(name=None):
+    column_id = df_in.at[index, "ID_key"]
+    excel_row = index + first_data_row
+    if pd.isna(column_id):
+        raise ValueError(f"Riga {excel_row}: tratto senza un ID_NUM di riferimento")
+    if not all(isfinite(value) for value in (gse, angle, top, bottom)) or abs(angle) >= 90:
+        raise ValueError(
+            f"Riga {excel_row} ({column_id}): controllare GSE, VertAng, TOP_El e BOT_El. "
+            "Servono valori numerici finiti e |VertAng| < 90°."
+        )
+    top_depths.append(calc_depth_along_axis(gse, top, angle))
+    bottom_depths.append(calc_depth_along_axis(gse, bottom, angle))
 
-print("\n--- Controllo profondità calcolate vs input ---")
-print(
-    df_in[
-        [
-            "ID_NUM",
-            "Depth_TOP", "Depth_TOP_calc",
-            "Depth_BOT", "Depth_BOT_calc"
-        ]
-    ]
-)
+df_in["Depth_TOP_calc"] = top_depths
+df_in["Depth_BOT_calc"] = bottom_depths
 
-# ============================================================
-# DIFFERENZE (CONTROLLO QUALITÀ)
-# ============================================================
-df_in["diff_TOP"] = df_in["Depth_TOP_calc"] - df_in["Depth_TOP"]
-df_in["diff_BOT"] = df_in["Depth_BOT_calc"] - df_in["Depth_BOT"]
+# Le profondità di riferimento sono facoltative.
+reference_depths = [field for field in ("Depth_TOP", "Depth_BOT") if field in df_in]
+if reference_depths:
+    print("\n--- Controllo profondità calcolate vs input ---")
+    diagnostic_columns = ["ID_NUM"]
+    differences = []
+    for field in reference_depths:
+        calculated = f"{field}_calc"
+        difference = field.replace("Depth_", "diff_")
+        df_in[difference] = df_in[calculated] - df_in[field]
+        diagnostic_columns.extend([field, calculated, difference])
+        differences.append(difference)
+    print(df_in[diagnostic_columns])
 
-print("\n--- Differenze (calc - input) ---")
-print(df_in[["ID_NUM", "diff_TOP", "diff_BOT"]])
-
-TOL = 1e-6
-if (df_in["diff_TOP"].abs() > TOL).any() or (df_in["diff_BOT"].abs() > TOL).any():
-    print("\n⚠️ ATTENZIONE: differenze significative nelle profondità calcolate!")
+    if (df_in[differences].abs() > 1e-6).any().any():
+        print("\n⚠️ ATTENZIONE: differenze significative nelle profondità calcolate!")
+    elif df_in[differences].notna().any().any():
+        print("\n✔ Profondità calcolate coerenti con i valori del file input")
 else:
-    print("\n✔ Profondità calcolate coerenti con i valori del file input")
+    print("\nProfondità calcolate dalla geometria. Nessuna profondità di riferimento nell'input.")
 
 # ============================================================
 # PROFONDITÀ USATE DALLO SCRIPT
@@ -238,6 +275,10 @@ src_cols = [
 ]
 df_src = df_in[src_cols].copy()
 
+# Ripeti quota e orientamento nelle righe successive dello stesso blocco.
+repeated_fields = ["GSE", "VertAng", "DipDir"]
+df_src[repeated_fields] = blocks[repeated_fields].ffill()
+
 # ============================================================
 # APERTURA FILE DESTINAZIONE
 # ============================================================
@@ -302,8 +343,7 @@ if available_rows < n_rows_to_write:
 # ============================================================
 # SCRITTURA VALORI
 # ============================================================
-for i, row in df_src.iterrows():
-    excel_row = excel_first_data_row + i
+for excel_row, (_, row) in enumerate(df_src.iterrows(), start=excel_first_data_row):
 
     # Name ID: solo sulla prima riga del blocco; nelle successive vuoto
     name_id_value = row["ID_NUM_raw"]
